@@ -204,12 +204,8 @@ final class ShotView: NSView {
 
     override func draw(_ dirty: NSRect) {
         let ctx = NSGraphicsContext.current!.cgContext
-        // Dondurulmuş ekran (CGImage üstten başlar, flipped görünümde ters çevirerek çiz)
-        ctx.saveGState()
-        ctx.translateBy(x: 0, y: bounds.height)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(image, in: bounds)
-        ctx.restoreGState()
+        // The frozen screen itself is the contents of the layer behind this view (see ScreenshotTool.present),
+        // so a mouse move no longer redraws the whole full-resolution image on the main thread.
 
         // Seçim dışını karart
         ctx.setFillColor(CGColor(gray: 0, alpha: 0.45))
@@ -360,7 +356,10 @@ final class ShotView: NSView {
 
     @objc private func toolChanged() { tool = Tool(rawValue: tools.selectedSegment) ?? .rect }
     @objc private func undo() { _ = marks.popLast(); needsDisplay = true }
-    @objc private func cancel() { onDone?() }
+    @objc private func cancel() { done() }
+
+    /// Closes the overlay once; a second Esc or a late click does nothing.
+    private func done() { let d = onDone; onDone = nil; d?() }
 
     // MARK: Çıktı
 
@@ -396,7 +395,7 @@ final class ShotView: NSView {
         let ns = NSImage(cgImage: img, size: NSSize(width: CGFloat(img.width) / scale, height: CGFloat(img.height) / scale))
         pb.writeObjects([ns])
         if let png = pngData() { pb.setData(png, forType: .png) }
-        onDone?()
+        done()
     }
 
     @objc func saveAndClose() {
@@ -431,21 +430,31 @@ extension NSBox {
 final class ScreenshotTool {
     private var window: ShotWindow?
     private var previousApp: NSRunningApplication?
+    /// When the capture in flight started. The overlay opens only once the capture is back, so until then
+    /// `window` is still nil. Without this a held shortcut (key repeat) started a second capture and opened
+    /// a second overlay over the first, and the first one could never be closed: the screen looked frozen.
+    private var captureStarted: TimeInterval?
 
-    var isActive: Bool { window != nil }
+    var isActive: Bool { window != nil || captureStarted != nil }
 
     /// Fare hangi ekrandaysa onu dondurur ve seçim kaplamasını açar.
     func start() {
-        guard window == nil, Permissions.screenRecording else {
-            if !Permissions.screenRecording { Permissions.openScreenRecording() }
-            return
-        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if window != nil { return }
+        // A capture that never answers must not lock the tool, so a pending one only counts for 3 s.
+        if let t = captureStarted, now - t < 3 { dlog("shot: yakalama suruyor, tekrar istek atlandi"); return }
+        guard Permissions.screenRecording else { Permissions.openScreenRecording(); return }
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
         guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return }
         previousApp = NSWorkspace.shared.frontmostApplication
+        captureStarted = now
+        dlog("shot: yakalama basladi")
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, _ in
-            guard let display = content?.displays.first(where: { $0.displayID == displayID }) else { return }
+            guard let display = content?.displays.first(where: { $0.displayID == displayID }) else {
+                DispatchQueue.main.async { self?.captureStarted = nil }
+                return
+            }
             let scale = screen.backingScaleFactor
             let cfg = SCStreamConfiguration()
             cfg.width = Int(screen.frame.width * scale)
@@ -454,11 +463,21 @@ final class ScreenshotTool {
             cfg.captureResolution = .best
             let filter = SCContentFilter(display: display, excludingWindows: [])
             SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) { img, _ in
-                guard let img else { return }
-                DispatchQueue.main.async { self?.present(img, scale: scale, on: screen) }
+                DispatchQueue.main.async { self?.captured(img, scale: scale, on: screen) }
             }
         }
     }
+
+    private func captured(_ img: CGImage?, scale: CGFloat, on screen: NSScreen) {
+        captureStarted = nil
+        guard let img else { dlog("shot: yakalama basarisiz"); return }
+        // Never two overlays: a late capture (one that took over 3 s) is dropped.
+        guard window == nil else { dlog("shot: kaplama zaten acik, ikincisi acilmadi"); return }
+        present(img, scale: scale, on: screen)
+    }
+
+    /// Closes the open overlay (debug hook).
+    func cancel() { finish(window) }
 
     private func present(_ img: CGImage, scale: CGFloat, on screen: NSScreen) {
         let w = ShotWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -469,19 +488,32 @@ final class ScreenshotTool {
         w.isReleasedWhenClosed = false
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         w.acceptsMouseMovedEvents = true
-        let view = ShotView(image: img, scale: scale, frame: CGRect(origin: .zero, size: screen.frame.size))
-        view.onDone = { [weak self] in self?.finish() }
-        w.contentView = view
+        let frame = CGRect(origin: .zero, size: screen.frame.size)
+        // The frozen screen is a layer's contents: shown once, not redrawn by the CPU on every mouse move.
+        let frozen = NSView(frame: frame)
+        frozen.wantsLayer = true
+        frozen.layer?.contents = img
+        frozen.layer?.contentsGravity = .resize
+        let view = ShotView(image: img, scale: scale, frame: frame)
+        view.autoresizingMask = [.width, .height]
+        frozen.addSubview(view)
+        view.onDone = { [weak self, weak w] in self?.finish(w) }
+        w.contentView = frozen
         window = w
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
         w.makeFirstResponder(view)
         NSCursor.crosshair.push()
+        dlog("shot: kaplama acildi")
     }
 
-    private func finish() {
+    /// Closes `w` itself rather than whatever `window` points to now, so an overlay can always be dismissed.
+    private func finish(_ w: ShotWindow?) {
+        guard let w else { return }
+        w.orderOut(nil)
         NSCursor.pop()
-        window?.orderOut(nil)
+        dlog("shot: kaplama kapandi")
+        guard w === window else { return }
         window = nil
         // Odağı önceki uygulamaya geri ver (⌘V hemen çalışsın)
         previousApp?.activate(options: [])

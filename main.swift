@@ -957,7 +957,10 @@ final class HotkeyTap {
         if ShotHotkey.recording { ShotHotkey.record(key, flags); return true }
         if ShotHotkey.enabled, !s.visible, ShotHotkey.matches(key, flags) {
             CarbonKeys.tapHandledAt = ProcessInfo.processInfo.systemUptime
-            DispatchQueue.main.async { onScreenshotHotkey?() }
+            // A held shortcut repeats: the repeats are swallowed, only the first press takes a screenshot.
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                DispatchQueue.main.async { onScreenshotHotkey?() }
+            }
             return true
         }
         let allMods: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
@@ -1542,6 +1545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "dockinfo": dlog(self.dock.describe())   // yalnız okur, ekranda bir şey açmaz
             case "settings": self.openSettings()
             case "shot": self.screenshot.start()
+            case "shotcancel": self.screenshot.cancel()
             case "swipeback": SwipeNav.go(back: true)
             case "swipeforward": SwipeNav.go(back: false)
             case "update": Updater.check(interactive: true)
